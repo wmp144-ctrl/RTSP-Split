@@ -1,0 +1,2 @@
+# Optional. Without it the UI opens in the default browser instead of a native window.
+pywebview>=4.4

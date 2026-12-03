@@ -1,0 +1,28 @@
+# local dev binaries (Windows runtime lives in bin/win64 and is tracked)
+.devbin/
+tmpdl/
+
+# application runtime output
+runtime/
+config.json
+config.json.tmp
+
+# python / pyinstaller
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.venv/
+venv/
+
+# misc
+*.log
+
+# mediamtx self-signed certificate (only when MoQ is enabled)
+auto.crt
+auto.key
+
+# Windows binaries are shipped compressed and unpacked on first start
+bin/win64/*.exe
+bin/win64/*.part

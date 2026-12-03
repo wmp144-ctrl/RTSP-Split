@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RTSP Split — تقسیم استریم دوربین</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">⧉</div>
+    <div class="brandtext">
+      <h1>تقسیم‌کننده استریم RTSP</h1>
+      <p>یک ورودی دوربین، چند خروجی مستقل · کاملاً آفلاین</p>
+    </div>
+  </div>
+  <div class="statusbox">
+    <span id="statusDot" class="dot idle"></span>
+    <div>
+      <div id="statusText">متوقف</div>
+      <div id="statusMeta" class="muted"></div>
+    </div>
+  </div>
+  <div class="topactions">
+    <button id="btnStart" class="btn primary">▶ شروع پخش</button>
+    <button id="btnStop" class="btn danger" disabled>■ توقف</button>
+  </div>
+</header>
+
+<div id="banner" class="banner hidden"></div>
+
+<main>
+  <div class="col side">
+    <section class="card">
+      <h2><span class="step">۱</span> ورودی دوربین</h2>
+      <label class="field">
+        <span>آدرس جریان (RTSP)</span>
+        <input id="inUrl" class="ltr" type="text" spellcheck="false" autocomplete="off"
+               placeholder="rtsp://192.168.1.64:554/Streaming/Channels/101">
+      </label>
+      <div class="row2">
+        <label class="field">
+          <span>نام کاربری <em>(اختیاری)</em></span>
+          <input id="inUser" class="ltr" type="text" spellcheck="false" autocomplete="off" placeholder="admin">
+        </label>
+        <label class="field">
+          <span>رمز عبور <em>(اختیاری)</em></span>
+          <input id="inPass" class="ltr" type="password" autocomplete="off" placeholder="••••••">
+        </label>
+      </div>
+      <div class="row2">
+        <label class="field">
+          <span>پروتکل انتقال</span>
+          <select id="inTransport">
+            <option value="tcp">TCP (پایدارتر)</option>
+            <option value="udp">UDP (کم‌تأخیرتر)</option>
+          </select>
+        </label>
+        <div class="field">
+          <span>رزولوشن منبع</span>
+          <div class="pair">
+            <input id="srcW" class="ltr" type="number" min="0" step="2" placeholder="1920">
+            <span class="x">×</span>
+            <input id="srcH" class="ltr" type="number" min="0" step="2" placeholder="1080">
+          </div>
+        </div>
+      </div>
+      <div class="btnrow">
+        <button id="btnProbe" class="btn">⟳ اتصال و دریافت رزولوشن</button>
+        <button id="btnSnap" class="btn ghost">📷 گرفتن تصویر</button>
+      </div>
+      <div id="probeInfo" class="hint">برای دیدن تصویر و رسم کادرها، ابتدا به دوربین وصل شوید.</div>
+    </section>
+
+    <section class="card">
+      <h2><span class="step">۲</span> تنظیمات سرور خروجی</h2>
+      <div class="row2">
+        <label class="field">
+          <span>پورت RTSP خروجی</span>
+          <input id="srvPort" class="ltr" type="number" min="1" max="65535" step="1">
+        </label>
+        <label class="field">
+          <span>انکودر</span>
+          <select id="encoder">
+            <option value="libx264">CPU — libx264 (سازگار با همه)</option>
+            <option value="h264_nvenc">NVIDIA — NVENC</option>
+            <option value="h264_qsv">Intel — Quick Sync</option>
+            <option value="h264_amf">AMD — AMF</option>
+          </select>
+        </label>
+      </div>
+      <label class="checkline">
+        <input id="audio" type="checkbox">
+        <span>انتقال صدا (در صورت وجود در ورودی)</span>
+      </label>
+      <label class="checkline">
+        <input id="autoRestart" type="checkbox">
+        <span>اتصال مجدد خودکار پس از قطعی دوربین</span>
+      </label>
+      <div class="urlnote">
+        لینک پایه خروجی: <code id="baseUrl" class="ltr">rtsp://127.0.0.1:8554/</code>
+      </div>
+      <div class="hint">اگر پخش‌کننده روی رایانه دیگری است، از همین آدرس با IP همین رایانه استفاده کنید و اجازه دسترسی به پورت را در Windows Firewall بدهید.</div>
+    </section>
+  </div>
+
+  <div class="col main">
+    <section class="card">
+      <div class="cardhead">
+        <h2><span class="step">۳</span> تقسیم تصویر</h2>
+        <div class="presets">
+          <label class="mini">ردیف <input id="rows" class="ltr" type="number" min="1" max="8" value="1"></label>
+          <label class="mini">ستون <input id="cols" class="ltr" type="number" min="1" max="8" value="2"></label>
+          <button id="btnGrid" class="btn tiny">⌗ اعمال شبکه</button>
+          <button id="btnSplitV" class="btn tiny ghost" title="دو نیمه چپ/راست">۲ نیمه</button>
+          <button id="btnSplitH" class="btn tiny ghost" title="دو نیمه بالا/پایین">۲ نیمه افقی</button>
+          <button id="btnQuad" class="btn tiny ghost">۴ بخش</button>
+          <button id="btnAdd" class="btn tiny ghost">+ خروجی</button>
+          <button id="btnClear" class="btn tiny ghost">پاک کردن</button>
+        </div>
+      </div>
+
+      <div class="canvasbox">
+        <canvas id="canvas" width="960" height="540"></canvas>
+        <div id="canvasEmpty" class="canvas-empty">
+          <div>تصویری برای نمایش نیست</div>
+          <small>برای رسم کادر خروجی‌ها، ابتدا «اتصال و دریافت رزولوشن» را بزنید</small>
+        </div>
+      </div>
+      <div class="canvashelp">کادرها را با کشیدن جابه‌جا کنید و از گوشه پایین-راست تغییر اندازه دهید. اعداد دقیق را هم می‌توانید در هر کارت وارد کنید.</div>
+
+      <div id="outputs" class="outputs"></div>
+    </section>
+
+    <section class="card">
+      <div class="cardhead">
+        <h2>گزارش اجرا</h2>
+        <div class="presets">
+          <span id="logStat" class="muted tiny"></span>
+          <button id="btnClearLog" class="btn tiny ghost">پاک کردن</button>
+        </div>
+      </div>
+      <pre id="log" class="log" dir="ltr"></pre>
+    </section>
+  </div>
+</main>
+
+<div id="toast" class="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>
