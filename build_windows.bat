@@ -9,7 +9,7 @@ if errorlevel 1 goto :err
 
 echo [2/3] Building RTSP-Split.exe ...
 python -m PyInstaller --noconfirm --clean --windowed --name RTSP-Split ^
-  --add-data "app\static;app\static" run.py
+  --add-data "app\static;app\static" --collect-submodules webview run.py
 if errorlevel 1 goto :err
 
 echo [3/3] Copying the offline runtime (bin folder) next to the exe...

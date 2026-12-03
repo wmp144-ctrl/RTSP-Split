@@ -93,6 +93,8 @@ function normalizeConfig(raw) {
     source: { width: 0, height: 0, fps: 25 },
     server: { port: 8554 },
     encoder: "libx264",
+    encoderPreset: "veryfast",
+    scaleQuality: "bicubic",
     audio: false,
     autoRestart: true,
     outputs: [],
@@ -102,6 +104,10 @@ function normalizeConfig(raw) {
   Object.assign(cfg.source, raw.source || {});
   Object.assign(cfg.server, raw.server || {});
   cfg.encoder = raw.encoder || "libx264";
+  cfg.encoderPreset = ["ultrafast", "veryfast", "faster"].includes(raw.encoderPreset)
+    ? raw.encoderPreset : "veryfast";
+  cfg.scaleQuality = ["bilinear", "bicubic", "lanczos"].includes(raw.scaleQuality)
+    ? raw.scaleQuality : "bicubic";
   cfg.audio = !!raw.audio;
   cfg.autoRestart = raw.autoRestart !== false;
   cfg.source.width = even(cfg.source.width);
@@ -144,6 +150,8 @@ function syncInputs() {
   $("srcH").value = cfg.source.height || "";
   $("srvPort").value = cfg.server.port || 8554;
   $("encoder").value = cfg.encoder || "libx264";
+  $("encoderPreset").value = cfg.encoderPreset || "veryfast";
+  $("scaleQuality").value = cfg.scaleQuality || "bicubic";
   $("audio").checked = !!cfg.audio;
   $("autoRestart").checked = cfg.autoRestart !== false;
 }
@@ -233,6 +241,34 @@ function renderAll() {
   renderOutputs();
   drawCanvas();
   updateUrls();
+  updateBitrateTotal();
+}
+
+function updateBitrateTotal() {
+  const el = $("bitrateTotal");
+  if (!el) return;
+  const active = state.config.outputs.filter((out) => out.enabled !== false);
+  const total = active.reduce((sum, out) => sum + intOr(out.bitrate), 0);
+  el.textContent = active.length
+    ? `${active.length} خروجی فعال · مجموع ${total.toLocaleString("fa-IR")} kbps`
+    : "";
+}
+
+/** Copy the values the server actually applied (clamped/even) back into the UI. */
+function adoptApplied(applied) {
+  if (!applied) return;
+  if (applied.source) {
+    if (applied.source.width) state.config.source.width = even(applied.source.width);
+    if (applied.source.height) state.config.source.height = even(applied.source.height);
+    if (applied.source.fps) state.config.source.fps = applied.source.fps;
+  }
+  (applied.outputs || []).forEach((item) => {
+    const target = state.config.outputs.find((out) => out.name === item.name);
+    if (!target) return;
+    ["x", "y", "w", "h", "width", "height", "bitrate", "fps"].forEach((key) => {
+      target[key] = intOr(item[key], target[key]);
+    });
+  });
 }
 
 /* ------------------------------------------------------------------ canvas */
@@ -457,20 +493,28 @@ function loadImage(src) {
 async function takeSnapshot() {
   if (!state.config.input.url) { toast("آدرس جریان ورودی را وارد کنید.", "warn"); return; }
   $("btnSnap").disabled = true;
-  const original = $("probeInfo").textContent;
   $("probeInfo").textContent = "در حال گرفتن تصویر از دوربین…";
   $("probeInfo").className = "hint";
   try {
     await probe(true);
     const data = await api("/api/snapshot", { input: state.config.input });
     loadImage(data.url);
-    $("probeInfo").textContent = original;
+    toast("تصویر از دوربین گرفته شد.", "ok");
   } catch (err) {
     toast(err.message, "error");
     $("probeInfo").textContent = err.message;
     $("probeInfo").className = "hint err";
   } finally {
     $("btnSnap").disabled = false;
+  }
+}
+
+function reportStreamError(err) {
+  toast(err.message, "error");
+  if (Array.isArray(err.log) && err.log.length) {
+    appendLogs(err.log.map((text, i) => ({
+      seq: Date.now() + i, t: Date.now() / 1000, src: "error", text,
+    })));
   }
 }
 
@@ -485,14 +529,33 @@ async function startStream() {
   try {
     const data = await api("/api/start", { config: state.config });
     state.runtime = data.runtime || state.runtime;
+    adoptApplied(state.runtime.applied);
+    renderAll();
     applyStatus();
-    updateUrls();
     toast("پخش آغاز شد؛ لینک‌های خروجی آماده‌اند.", "ok");
   } catch (err) {
-    toast(err.message, "error");
-    if (Array.isArray(err.log) && err.log.length) {
-      appendLogs(err.log.map((text, i) => ({ seq: Date.now() + i, t: Date.now() / 1000, src: "error", text })));
-    }
+    reportStreamError(err);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function restartStream() {
+  if (!state.runtime.running) return;
+  setBusy(true);
+  try {
+    await api("/api/stop", {});
+    state.runtime = { running: false, outputs: {} };
+    applyStatus();
+    const data = await api("/api/start", { config: state.config });
+    state.runtime = data.runtime || state.runtime;
+    adoptApplied(state.runtime.applied);
+    renderAll();
+    applyStatus();
+    toast("تنظیمات جدید اعمال شد.", "ok");
+  } catch (err) {
+    reportStreamError(err);
+    pollStatus();
   } finally {
     setBusy(false);
   }
@@ -515,6 +578,7 @@ async function stopStream() {
 function setBusy(busy) {
   state.busy = busy;
   $("btnStart").disabled = busy || !!state.runtime.running;
+  $("btnRestart").disabled = busy || !state.runtime.running;
   $("btnStop").disabled = busy || !state.runtime.running;
 }
 
@@ -527,6 +591,8 @@ function applyStatus() {
   $("statusMeta").textContent = running
     ? `${Object.keys(rt.outputs || {}).length} خروجی · ${fmtUptime(rt.uptime)}${rt.restarts ? ` · ${rt.restarts} اتصال مجدد` : ""}`
     : "";
+  $("runHint").classList.toggle("hidden", !running);
+  updateBitrateTotal();
   setBusy(state.busy);
 
   state.config.outputs.forEach((out, i) => {
@@ -546,7 +612,8 @@ function applyStatus() {
       badge.textContent = info.readers ? `پخش می‌شود · ${info.readers} بیننده` : "پخش می‌شود";
     } else {
       badge.className = "badge wait";
-      badge.textContent = "در انتظار جریان";
+      const age = intOr(info.lastProgressAge, 0);
+      badge.textContent = age > 2 ? `در انتظار جریان · ${age} ثانیه` : "در انتظار جریان";
     }
   });
 }
@@ -630,6 +697,8 @@ function bindEvents() {
     updateUrls();
   });
   change("encoder", (el) => { state.config.encoder = el.value; });
+  change("encoderPreset", (el) => { state.config.encoderPreset = el.value; });
+  change("scaleQuality", (el) => { state.config.scaleQuality = el.value; });
   change("audio", (el) => { state.config.audio = el.checked; });
   change("autoRestart", (el) => { state.config.autoRestart = el.checked; });
 
@@ -638,6 +707,7 @@ function bindEvents() {
   $("btnProbe").addEventListener("click", () => probe());
   $("btnSnap").addEventListener("click", takeSnapshot);
   $("btnStart").addEventListener("click", startStream);
+  $("btnRestart").addEventListener("click", restartStream);
   $("btnStop").addEventListener("click", stopStream);
 
   $("btnGrid").addEventListener("click", () => applyGrid($("rows").value, $("cols").value));
@@ -692,6 +762,7 @@ function bindEvents() {
     }
     state.selected = i;
     drawCanvas();
+    updateBitrateTotal();
     applyStatus();
     scheduleSave();
   });

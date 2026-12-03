@@ -24,6 +24,7 @@
   </div>
   <div class="topactions">
     <button id="btnStart" class="btn primary">▶ شروع پخش</button>
+    <button id="btnRestart" class="btn" disabled title="تنظیمات جدید را روی پخش در حال اجرا اعمال می‌کند">⟳ شروع مجدد</button>
     <button id="btnStop" class="btn danger" disabled>■ توقف</button>
   </div>
 </header>
@@ -90,6 +91,24 @@
           </select>
         </label>
       </div>
+      <div class="row2">
+        <label class="field">
+          <span>پروفایل انکودر (مصرف CPU)</span>
+          <select id="encoderPreset">
+            <option value="ultrafast">حداکثر صرفه‌جویی — ultrafast</option>
+            <option value="veryfast">متعادل — veryfast</option>
+            <option value="faster">کیفیت بیشتر — faster</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>کیفیت مقیاس تصویر</span>
+          <select id="scaleQuality">
+            <option value="bilinear">سریع‌ترین — bilinear</option>
+            <option value="bicubic">متعادل — bicubic</option>
+            <option value="lanczos">بهترین کیفیت — lanczos</option>
+          </select>
+        </label>
+      </div>
       <label class="checkline">
         <input id="audio" type="checkbox">
         <span>انتقال صدا (در صورت وجود در ورودی)</span>
@@ -110,6 +129,7 @@
       <div class="cardhead">
         <h2><span class="step">۳</span> تقسیم تصویر</h2>
         <div class="presets">
+          <span id="bitrateTotal" class="muted tiny"></span>
           <label class="mini">ردیف <input id="rows" class="ltr" type="number" min="1" max="8" value="1"></label>
           <label class="mini">ستون <input id="cols" class="ltr" type="number" min="1" max="8" value="2"></label>
           <button id="btnGrid" class="btn tiny">⌗ اعمال شبکه</button>
@@ -129,6 +149,7 @@
         </div>
       </div>
       <div class="canvashelp">کادرها را با کشیدن جابه‌جا کنید و از گوشه پایین-راست تغییر اندازه دهید. اعداد دقیق را هم می‌توانید در هر کارت وارد کنید.</div>
+      <div id="runHint" class="hint hidden">پخش در حال اجراست؛ تغییرات ابعاد، رزولوشن و کیفیت با «شروع مجدد» اعمال می‌شود.</div>
 
       <div id="outputs" class="outputs"></div>
     </section>

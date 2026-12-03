@@ -5,12 +5,22 @@ scales it and publishes the result to the bundled MediaMTX RTSP server. MediaMTX
 then serves every output path to any RTSP client (VLC, NVR, monitoring app, ...).
 
 Everything runs locally: no cloud service, no account, no internet connection.
+
+Stability notes
+---------------
+* start/stop are serialised, while status polling never blocks on a long action;
+* the watchdog restarts FFmpeg with exponential backoff when the camera drops;
+* a stall (socket open, no frames arriving) is detected through the MediaMTX API
+  byte counters and recovers by reconnecting;
+* if the RTSP server itself dies, the whole stack is rebuilt;
+* children are placed in a kill-on-close Windows job object (app/procguard.py),
+  so a crashed application cannot leave FFmpeg eating CPU behind;
+* FFmpeg decodes the camera exactly once regardless of the output count.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import socket
@@ -22,30 +32,49 @@ from collections import deque
 from pathlib import Path
 from urllib.parse import quote
 
-from .paths import IS_WINDOWS, app_dir, bin_dir, runtime_dir
+from .paths import IS_WINDOWS, bin_dir, runtime_dir
+from .procguard import ProcessGuard
 
 MAX_OUTPUTS = 16
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _URL_CRED_RE = re.compile(r"://[^/@]*:[^/@]*@")
 _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 
-# name -> (ffmpeg encoder arguments, pixel format)
+RESTART_MIN_DELAY = 3.0
+RESTART_MAX_DELAY = 30.0
+STALL_TIMEOUT = 35.0
+_WATCH_INTERVAL = 2.0
+
+ENCODER_PRESETS = ("ultrafast", "veryfast", "faster")
+SCALE_FLAGS = ("bilinear", "bicubic", "lanczos")
+DEFAULT_PRESET = "veryfast"
+DEFAULT_SCALE = "bicubic"
+
+# encoder -> (codec arguments, pixel format, preset flag, preset mapping)
 ENCODERS = {
     "libx264": (
-        ["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-profile:v", "high"],
+        ["-c:v", "libx264", "-tune", "zerolatency", "-profile:v", "high"],
         "yuv420p",
+        "-preset",
+        {"ultrafast": "ultrafast", "veryfast": "veryfast", "faster": "faster"},
     ),
     "h264_nvenc": (
-        ["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-rc", "cbr"],
+        ["-c:v", "h264_nvenc", "-tune", "ll", "-rc", "cbr"],
         "yuv420p",
+        "-preset",
+        {"ultrafast": "p1", "veryfast": "p4", "faster": "p5"},
     ),
     "h264_qsv": (
-        ["-c:v", "h264_qsv", "-preset", "veryfast"],
+        ["-c:v", "h264_qsv"],
         "nv12",
+        "-preset",
+        {"ultrafast": "veryfast", "veryfast": "faster", "faster": "medium"},
     ),
     "h264_amf": (
-        ["-c:v", "h264_amf", "-usage", "lowlatency", "-quality", "speed", "-rc", "cbr"],
+        ["-c:v", "h264_amf", "-usage", "lowlatency", "-rc", "cbr"],
         "yuv420p",
+        "-quality",
+        {"ultrafast": "speed", "veryfast": "balanced", "faster": "quality"},
     ),
 }
 
@@ -68,6 +97,8 @@ def default_config() -> dict:
         "source": {"width": 0, "height": 0, "fps": 25},
         "server": {"port": 8554},
         "encoder": "libx264",
+        "encoderPreset": DEFAULT_PRESET,
+        "scaleQuality": DEFAULT_SCALE,
         "audio": False,
         "autoRestart": True,
         "outputs": [],
@@ -118,6 +149,13 @@ def normalize_config(raw: dict) -> dict:
     if encoder not in ENCODERS:
         raise ConfigError("انکودر انتخاب‌شده در این نسخه پشتیبانی نمی‌شود.")
 
+    preset = str(raw.get("encoderPreset") or DEFAULT_PRESET)
+    if preset not in ENCODER_PRESETS:
+        preset = DEFAULT_PRESET
+    scale = str(raw.get("scaleQuality") or DEFAULT_SCALE)
+    if scale not in SCALE_FLAGS:
+        scale = DEFAULT_SCALE
+
     items = raw.get("outputs") or []
     if not isinstance(items, list) or not items:
         raise ConfigError("حداقل یک خروجی تعریف کنید (از دکمه‌های تقسیم استفاده کنید).")
@@ -148,6 +186,10 @@ def normalize_config(raw: dict) -> dict:
 
         bitrate = min(max(to_int(item.get("bitrate"), 2500), 100), 50000)
         out_fps = min(max(to_int(item.get("fps"), 0), 0), 60)
+        # Never ask the encoder for more frames than the camera delivers.
+        if out_fps and fps_hint and out_fps >= round(fps_hint):
+            # Same as the camera frame rate: let frames pass untouched (no fps filter).
+            out_fps = 0
 
         outputs.append(
             {
@@ -178,6 +220,8 @@ def normalize_config(raw: dict) -> dict:
         "source": {"width": sw, "height": sh, "fps": fps_hint},
         "server": {"port": port},
         "encoder": encoder,
+        "encoderPreset": preset,
+        "scaleQuality": scale,
         "audio": bool(raw.get("audio")),
         "autoRestart": raw.get("autoRestart", True) is not False,
         "outputs": outputs,
@@ -225,16 +269,26 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-def local_ip() -> str:
-    """Best-effort LAN address of this machine (no packet is actually sent)."""
+_ip_cache: tuple[float, str] = (0.0, "")
+
+
+def local_ip(refresh: float = 15.0) -> str:
+    """Best-effort LAN address of this machine (cached, no packet is sent)."""
+    global _ip_cache
+    now = time.monotonic()
+    stamp, value = _ip_cache
+    if value and now - stamp < refresh:
+        return value
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect(("10.255.255.255", 1))
-        return sock.getsockname()[0]
+        value = sock.getsockname()[0]
     except OSError:
-        return "127.0.0.1"
+        value = value or "127.0.0.1"
     finally:
         sock.close()
+    _ip_cache = (now, value)
+    return value
 
 
 def run_command(cmd: list[str], timeout: float) -> tuple[int, str, str]:
@@ -281,6 +335,8 @@ def friendly_error(text: str) -> str:
         return "جریان دریافتی قابل خواندن نیست (احتمالاً HTTPS/ONVIF است؛ آدرس RTSP را بررسی کنید)."
     if "no such file" in low:
         return "فایل/برنامه لازم پیدا نشد."
+    if "already in use" in low:
+        return "پورت یا منبع مورد نیاز در حال استفاده است."
     return "خطا در ارتباط با دوربین."
 
 
@@ -350,18 +406,29 @@ class Pipeline:
     def __init__(self) -> None:
         self.log = LogBuffer()
         self.bins = Binaries()
-        self._lock = threading.RLock()
+        self.guard = ProcessGuard()
+
+        self._lock = threading.RLock()      # protects the fields below
+        self._op_lock = threading.Lock()    # serialises start()/stop()
         self._stop_evt = threading.Event()
         self._running = False
+        self._run_id = 0
         self.cfg: dict | None = None
-        self.started_at: float = 0.0
+        self.started_at = 0.0
+
         self._port = 8554
         self._api_port = 0
         self._proc_ff: subprocess.Popen | None = None
         self._proc_mtx: subprocess.Popen | None = None
         self._watchdog: threading.Thread | None = None
-        self._mediamtx_cfg = runtime_dir() / "mediamtx.yml"
+
+        self._ff_started = 0.0
+        self._last_progress = 0.0
+        self._last_bytes = 0
+        self._backoff = RESTART_MIN_DELAY
         self._restarts = 0
+
+        self._mediamtx_cfg = runtime_dir() / "mediamtx.yml"
 
     # -- public API ------------------------------------------------------- #
 
@@ -372,7 +439,8 @@ class Pipeline:
         cmd = [self.bins.ffprobe, "-hide_banner", "-v", "error",
                "-print_format", "json", "-show_streams", "-select_streams", "v:0"]
         if url.lower().startswith("rtsp://"):
-            cmd += ["-rtsp_transport", "udp" if source.get("transport") == "udp" else "tcp"]
+            cmd += ["-rtsp_transport", "udp" if source.get("transport") == "udp" else "tcp",
+                    "-timeout", "10000000"]
         cmd += ["-i", url]
         rc, out, err = run_command(cmd, timeout=20)
         if rc != 0:
@@ -408,7 +476,8 @@ class Pipeline:
                 pass
         cmd = [self.bins.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y"]
         if url.lower().startswith("rtsp://"):
-            cmd += ["-rtsp_transport", "udp" if source.get("transport") == "udp" else "tcp"]
+            cmd += ["-rtsp_transport", "udp" if source.get("transport") == "udp" else "tcp",
+                    "-timeout", "10000000"]
         cmd += ["-i", url, "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2",
                 "-q:v", "4", "-update", "1", str(target)]
         rc, out, err = run_command(cmd, timeout=20)
@@ -419,9 +488,10 @@ class Pipeline:
         return {"path": str(target), "bytes": target.stat().st_size}
 
     def start(self, raw_cfg: dict) -> dict:
-        with self._lock:
-            if self._running:
-                raise PipelineError("پخش از قبل در حال اجراست.")
+        with self._op_lock:
+            with self._lock:
+                if self._running:
+                    raise PipelineError("پخش از قبل در حال اجراست.")
             missing = self.bins.missing()
             if missing:
                 raise PipelineError(
@@ -429,73 +499,80 @@ class Pipeline:
                     " — پوشه bin را در کنار برنامه قرار دهید."
                 )
             cfg = normalize_config(raw_cfg)
-            self._port = cfg["server"]["port"]
-            if not port_is_free("0.0.0.0", self._port):
+            port = cfg["server"]["port"]
+            if not port_is_free("0.0.0.0", port):
                 raise PipelineError(
-                    f"پورت {self._port} آزاد نیست؛ یا برنامه دیگری از آن استفاده می‌کند یا پخش قبلی هنوز بسته نشده است."
+                    f"پورت {port} آزاد نیست؛ یا برنامه دیگری از آن استفاده می‌کند یا پخش قبلی هنوز بسته نشده است."
                 )
 
             self.log.clear()
             self._stop_evt.clear()
-            self._restarts = 0
-            self.cfg = cfg
+            self._port = port
             self._api_port = free_port()
-
+            self._restarts = 0
+            self._backoff = RESTART_MIN_DELAY
             self._write_mediamtx_config()
-            self._spawn_mediamtx()
-            try:
-                self._wait_for_port(self._port, timeout=10)
-            except PipelineError:
-                self._kill(self._proc_mtx)
-                self._proc_mtx = None
-                self.cfg = None
-                raise
 
+            started = False
             try:
+                self._spawn_mediamtx()
+                self._wait_for_port(port, timeout=10)
                 self._proc_ff = self._spawn_ffmpeg(cfg)
-            except Exception:
-                self._kill(self._proc_mtx)
-                self._proc_mtx = None
-                self.cfg = None
-                raise
+                time.sleep(1.2)
+                if self._proc_ff.poll() is not None:
+                    code = self._proc_ff.returncode
+                    ff_lines = [line for line in self.log.tail(150) if line.startswith("[ffmpeg]")]
+                    detail = (ff_lines[-1].split("] ", 1)[-1] if ff_lines else "").strip()
+                    message = f"پخش آغاز نشد: {friendly_error(detail)}"
+                    if detail:
+                        message += f" ({detail[:160]})"
+                    self.log.add("app", f"FFmpeg با کد {code} خارج شد.")
+                    raise PipelineError(message)
+                started = True
+            finally:
+                if not started:
+                    self._cleanup_processes()
+                    with self._lock:
+                        self.cfg = None
 
-            time.sleep(1.2)
-            if self._proc_ff.poll() is not None:
-                code = self._proc_ff.returncode
-                ff_lines = [line for line in self.log.tail(150) if line.startswith("[ffmpeg]")]
-                detail = (ff_lines[-1].split("] ", 1)[-1] if ff_lines else "").strip()
-                self.stop()
-                message = f"پخش آغاز نشد: {friendly_error(detail)}"
-                if detail:
-                    message += f" ({detail[:160]})"
-                self.log.add("app", f"FFmpeg با کد {code} خارج شد.")
-                raise PipelineError(message)
-
-            self._running = True
-            self.started_at = time.time()
-            self._watchdog = threading.Thread(target=self._watch, name="watchdog", daemon=True)
-            self._watchdog.start()
-            self.log.add("app", f"پخش آغاز شد — {len(cfg['outputs'])} خروجی روی پورت {self._port}")
+            with self._lock:
+                self.cfg = cfg
+                self._running = True
+                self._run_id += 1
+                run_id = self._run_id
+                self.started_at = time.time()
+                self._ff_started = time.time()
+                self._last_progress = time.time()
+                self._last_bytes = 0
+                self._watchdog = threading.Thread(
+                    target=self._watch, args=(run_id,), name="watchdog", daemon=True
+                )
+                self._watchdog.start()
+            self.log.add(
+                "app",
+                f"پخش آغاز شد — {len(cfg['outputs'])} خروجی روی پورت {port} "
+                f"(انکودر {cfg['encoder']} / {cfg['encoderPreset']}، مقیاس {cfg['scaleQuality']})",
+            )
             return self.status()
 
     def stop(self) -> dict:
-        with self._lock:
-            was_running = self._running
-            self._running = False
-            self._stop_evt.set()
-            ff, mtx = self._proc_ff, self._proc_mtx
-            self._proc_ff = self._proc_mtx = None
-            watchdog = self._watchdog
-            self._watchdog = None
-        self._kill(ff)
-        self._kill(mtx)
+        with self._op_lock:
+            with self._lock:
+                was_running = self._running
+                self._running = False
+                self._run_id += 1          # invalidate the current watchdog
+                self._stop_evt.set()
+                watchdog = self._watchdog
+                self._watchdog = None
+            self._cleanup_processes()
+            with self._lock:
+                self.cfg = None
+                self.started_at = 0.0
+            if was_running:
+                self.log.add("app", "پخش متوقف شد.")
+        # The watchdog exits on the run id, so it never needs a long join here.
         if watchdog and watchdog.is_alive() and watchdog is not threading.current_thread():
-            watchdog.join(timeout=5)
-        if was_running:
-            self.log.add("app", "پخش متوقف شد.")
-        with self._lock:
-            self.cfg = None
-            self.started_at = 0.0
+            watchdog.join(timeout=2)
         return self.status()
 
     def shutdown(self) -> None:
@@ -503,6 +580,8 @@ class Pipeline:
             self.stop()
         except Exception:  # pragma: no cover - best effort on exit
             pass
+        finally:
+            self.guard.close()
 
     def status(self) -> dict:
         with self._lock:
@@ -513,8 +592,10 @@ class Pipeline:
             mtx_alive = bool(self._proc_mtx and self._proc_mtx.poll() is None)
             port = self._port
             restarts = self._restarts
+            last_progress = self._last_progress
         api = self._read_paths() if (running and mtx_alive) else {}
         host = local_ip()
+        now = time.time()
         outputs = {}
         if cfg:
             for out in cfg["outputs"]:
@@ -529,13 +610,15 @@ class Pipeline:
                     "width": out["width"],
                     "height": out["height"],
                     "bitrate": out["bitrate"],
+                    "fps": out["fps"],
+                    "lastProgressAge": int(max(0, now - last_progress)) if running else 0,
                     "region": {"x": out["x"], "y": out["y"], "w": out["w"], "h": out["h"]},
                 }
         return {
             "running": running,
             "ffmpegAlive": ff_alive,
             "mediamtxAlive": mtx_alive,
-            "uptime": int(time.time() - started_at) if running and started_at else 0,
+            "uptime": int(now - started_at) if running and started_at else 0,
             "restarts": restarts,
             "port": port,
             "host": host,
@@ -543,7 +626,65 @@ class Pipeline:
             "applied": cfg,
         }
 
-    # -- internals -------------------------------------------------------- #
+    # -- process helpers -------------------------------------------------- #
+
+    def _spawn(self, cmd: list[str], source: str, cwd: str | None = None) -> subprocess.Popen:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        self.guard.assign(proc)
+        threading.Thread(target=self._pump, args=(proc, source), name=f"log-{source}", daemon=True).start()
+        return proc
+
+    def _spawn_mediamtx(self) -> None:
+        self._proc_mtx = self._spawn(
+            [self.bins.mediamtx, str(self._mediamtx_cfg)],
+            "mediamtx",
+            cwd=str(self._mediamtx_cfg.parent),
+        )
+
+    def _spawn_ffmpeg(self, cfg: dict) -> subprocess.Popen:
+        cmd = self._ffmpeg_command(cfg)
+        self.log.add("app", "دستور FFmpeg: " + " ".join(mask_url(part) for part in cmd))
+        return self._spawn(cmd, "ffmpeg")
+
+    def _pump(self, proc: subprocess.Popen, source: str) -> None:
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            for raw in iter(stream.readline, b""):
+                line = raw.decode("utf-8", "replace").strip()
+                if line:
+                    self.log.add(source, line)
+        except Exception:  # pragma: no cover - stream closed while stopping
+            pass
+
+    @staticmethod
+    def _kill(proc: subprocess.Popen | None) -> None:
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+    def _cleanup_processes(self) -> None:
+        with self._lock:
+            ff, mtx = self._proc_ff, self._proc_mtx
+            self._proc_ff = self._proc_mtx = None
+        self._kill(ff)
+        self._kill(mtx)
 
     def _write_mediamtx_config(self) -> None:
         text = (
@@ -577,43 +718,6 @@ class Pipeline:
         )
         self._mediamtx_cfg.write_text(text, encoding="utf-8")
 
-    def _spawn_mediamtx(self) -> None:
-        proc = subprocess.Popen(
-            [self.bins.mediamtx, str(self._mediamtx_cfg)],
-            cwd=str(self._mediamtx_cfg.parent),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        self._proc_mtx = proc
-        threading.Thread(target=self._pump, args=(proc, "mediamtx"), daemon=True).start()
-
-    def _spawn_ffmpeg(self, cfg: dict) -> subprocess.Popen:
-        cmd = self._ffmpeg_command(cfg)
-        self.log.add("app", "دستور FFmpeg: " + " ".join(mask_url(part) for part in cmd))
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        threading.Thread(target=self._pump, args=(proc, "ffmpeg"), daemon=True).start()
-        return proc
-
-    def _pump(self, proc: subprocess.Popen, source: str) -> None:
-        stream = proc.stderr or proc.stdout
-        if stream is None:
-            return
-        try:
-            for raw in iter(stream.readline, b""):
-                line = raw.decode("utf-8", "replace").strip()
-                if line:
-                    self.log.add(source, line)
-        except Exception:  # pragma: no cover - stream closed while stopping
-            pass
-
     def _ffmpeg_command(self, cfg: dict) -> list[str]:
         url = with_credentials(cfg["input"])
         transport = cfg["input"]["transport"]
@@ -631,17 +735,17 @@ class Pipeline:
 
         cmd += ["-i", url, "-filter_complex", self._filter_graph(cfg)]
 
-        enc_args, pix_fmt = ENCODERS[cfg["encoder"]]
+        codec_args, pix_fmt, preset_flag, preset_map = ENCODERS[cfg["encoder"]]
+        preset = preset_map.get(cfg["encoderPreset"], preset_map[DEFAULT_PRESET])
         fps_hint = cfg["source"].get("fps") or 25
         for index, out in enumerate(cfg["outputs"]):
             fps_eff = out["fps"] or fps_hint
+            bitrate = out["bitrate"]
             cmd += ["-map", f"[v{index}]"]
-            cmd += list(enc_args)
-            cmd += ["-pix_fmt", pix_fmt,
-                    "-g", str(max(2, int(round(fps_eff)))),
-                    "-b:v", f"{out['bitrate']}k",
-                    "-maxrate", f"{out['bitrate']}k",
-                    "-bufsize", f"{out['bitrate'] * 2}k"]
+            cmd += list(codec_args)
+            cmd += [preset_flag, preset, "-pix_fmt", pix_fmt]
+            cmd += ["-g", str(max(2, int(round(fps_eff))))]
+            cmd += ["-b:v", f"{bitrate}k", "-maxrate", f"{bitrate}k", "-bufsize", f"{bitrate * 2}k"]
             if cfg["audio"]:
                 cmd += ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "96k", "-ar", "48000", "-ac", "2"]
             cmd += ["-f", "rtsp", "-rtsp_transport", "tcp",
@@ -652,6 +756,7 @@ class Pipeline:
     def _filter_graph(cfg: dict) -> str:
         outputs = cfg["outputs"]
         count = len(outputs)
+        scale_flags = cfg.get("scaleQuality") or DEFAULT_SCALE
         chains: list[str] = []
         if count > 1:
             chains.append("[0:v]split=" + str(count) + "".join(f"[s{i}]" for i in range(count)))
@@ -662,7 +767,7 @@ class Pipeline:
             steps = [f"crop={out['w']}:{out['h']}:{out['x']}:{out['y']}"]
             if out["fps"]:
                 steps.append(f"fps={out['fps']}")
-            steps.append(f"scale={out['width']}:{out['height']}:flags=lanczos")
+            steps.append(f"scale={out['width']}:{out['height']}:flags={scale_flags}")
             steps.append("setsar=1")
             chains.append(sources[index] + ",".join(steps) + f"[v{index}]")
         return ";".join(chains)
@@ -682,6 +787,13 @@ class Pipeline:
             time.sleep(0.25)
         raise PipelineError("سرور RTSP در زمان مورد انتظار آماده نشد.")
 
+    def _wait_for_port_free(self, port: int, timeout: float = 5.0) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if port_is_free("0.0.0.0", port):
+                return
+            time.sleep(0.2)
+
     def _read_paths(self) -> dict:
         try:
             with urllib.request.urlopen(
@@ -692,51 +804,143 @@ class Pipeline:
         except Exception:
             return {}
 
-    def _watch(self) -> None:
-        """Restart FFmpeg when the camera drops, typical for CCTV installations."""
-        while not self._stop_evt.wait(2.0):
+    # -- supervision ------------------------------------------------------ #
+
+    def _owns(self, run_id: int) -> bool:
+        """True while this watchdog still belongs to the active run."""
+        with self._lock:
+            return self._run_id == run_id and self._running
+
+    def _watch(self, run_id: int) -> None:
+        """Supervise both processes: restart FFmpeg, detect stalls, rebuild the server."""
+        while not self._stop_evt.wait(_WATCH_INTERVAL):
+            if not self._owns(run_id):
+                return
             with self._lock:
                 if not self._running:
                     return
                 cfg = self.cfg
                 ff = self._proc_ff
                 mtx = self._proc_mtx
-                mtx_dead = bool(mtx and mtx.poll() is not None)
-            if mtx_dead:
-                self.log.add("app", "سرور MediaMTX متوقف شد؛ پخش قطع می‌شود.")
-                with self._lock:
-                    self._running = False
+            if not cfg:
                 return
-            if ff is None or ff.poll() is None:
-                continue
-            code = ff.returncode
-            if not cfg or not cfg.get("autoRestart", True):
-                self.log.add("app", f"FFmpeg متوقف شد (کد {code})؛ اتصال مجدد خودکار خاموش است.")
-                with self._lock:
-                    self._running = False
-                return
-            self.log.add("app", f"FFmpeg متوقف شد (کد {code})؛ ۳ ثانیه بعد اتصال مجدد…")
-            if self._stop_evt.wait(3.0):
-                return
-            with self._lock:
-                if not self._running:
-                    return
-                try:
-                    self._proc_ff = self._spawn_ffmpeg(cfg)
-                    self._restarts += 1
-                    self.log.add("app", "اتصال مجدد برقرار شد.")
-                except Exception as exc:  # pragma: no cover - rare
-                    self.log.add("app", f"اتصال مجدد ناموفق بود: {exc}")
 
-    @staticmethod
-    def _kill(proc: subprocess.Popen | None) -> None:
-        if proc is None or proc.poll() is not None:
+            if mtx is not None and mtx.poll() is not None:
+                if not self._recover_server(cfg, run_id):
+                    if self._running:
+                        self.stop()
+                    return
+                continue
+
+            if ff is None or ff.poll() is not None:
+                code = ff.returncode if ff is not None else "?"
+                if not cfg.get("autoRestart", True):
+                    self.log.add("app", f"FFmpeg متوقف شد (کد {code})؛ اتصال مجدد خودکار خاموش است.")
+                    self.stop()
+                    return
+                delay = int(self._backoff)
+                self.log.add("app", f"FFmpeg متوقف شد (کد {code})؛ {delay} ثانیه بعد تلاش دوباره…")
+                if self._stop_evt.wait(delay):
+                    return
+                if not self._owns(run_id):
+                    return
+                with self._lock:
+                    if not self._running:
+                        return
+                    if self._proc_ff is not None and self._proc_ff.poll() is None:
+                        continue
+                    try:
+                        self._proc_ff = self._spawn_ffmpeg(cfg)
+                        self._ff_started = time.time()
+                        self._last_progress = time.time()
+                        self._restarts += 1
+                        self.log.add("app", "اتصال مجدد برقرار شد.")
+                    except Exception as exc:  # pragma: no cover - rare
+                        self.log.add("app", f"اتصال مجدد ناموفق بود: {exc}")
+                self._backoff = min(self._backoff * 2, RESTART_MAX_DELAY)
+                continue
+
+            self._check_progress(run_id)
+
+    def _check_progress(self, run_id: int) -> None:
+        """Detect a frozen camera (open socket, no new frames) and reconnect."""
+        if not self._owns(run_id):
             return
-        try:
-            proc.terminate()
-            proc.wait(timeout=3)
-        except Exception:
+        with self._lock:
+            started = self._ff_started
+            last = self._last_progress
+        if not started:
+            return
+        paths = self._read_paths()
+        now = time.time()
+        if not paths:
+            # API temporarily unreachable: keep the stream, do not count as a stall.
+            with self._lock:
+                self._last_progress = now
+            return
+        total = 0
+        for item in paths.values():
             try:
-                proc.kill()
-            except Exception:
-                pass
+                total += int(item.get("bytesReceived") or 0)
+            except (TypeError, ValueError):
+                continue
+        if total <= 0:
+            with self._lock:
+                self._last_progress = now
+            return
+        if not self._owns(run_id):
+            return
+        with self._lock:
+            if total != self._last_bytes:
+                self._last_bytes = total
+                self._last_progress = now
+                self._backoff = RESTART_MIN_DELAY
+                return
+            stalled_for = now - last
+            ff = self._proc_ff
+            healthy_for = now - started
+        if stalled_for < STALL_TIMEOUT or healthy_for < STALL_TIMEOUT:
+            return
+        if ff is None or ff.poll() is not None:
+            return
+        self.log.add("app", "جریان تصویر از دوربین قطع شده است (بدون فریم جدید)؛ اتصال دوباره…")
+        with self._lock:
+            self._last_progress = now
+        self._kill(ff)
+
+    def _recover_server(self, cfg: dict, run_id: int) -> bool:
+        """Rebuild MediaMTX (and FFmpeg) after an unexpected server exit.
+
+        Runs under the operation lock so a concurrent stop() cannot leave a new
+        server or FFmpeg process behind.
+        """
+        if not self._op_lock.acquire(timeout=5):
+            return False
+        try:
+            if not self._owns(run_id):
+                return False
+            self.log.add("app", "سرور RTSP متوقف شد؛ راه‌اندازی دوباره…")
+            with self._lock:
+                ff = self._proc_ff
+                self._proc_ff = None
+            self._kill(ff)
+            self._wait_for_port_free(self._port)
+            self._spawn_mediamtx()
+            self._wait_for_port(self._port, timeout=10)
+            with self._lock:
+                if not (self._run_id == run_id and self._running):  # stopped meanwhile
+                    mtx, self._proc_mtx = self._proc_mtx, None
+                    self._kill(mtx)
+                    return False
+                self._proc_ff = self._spawn_ffmpeg(cfg)
+                self._ff_started = time.time()
+                self._last_progress = time.time()
+                self._last_bytes = 0
+                self._restarts += 1
+            self.log.add("app", "سرور RTSP و پخش دوباره راه‌اندازی شدند.")
+            return True
+        except Exception as exc:
+            self.log.add("app", f"راه‌اندازی دوباره ناموفق بود: {exc}")
+            return False
+        finally:
+            self._op_lock.release()

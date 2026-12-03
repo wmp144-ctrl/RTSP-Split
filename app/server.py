@@ -7,7 +7,6 @@ network except the RTSP outputs themselves.
 from __future__ import annotations
 
 import json
-import mimetypes
 import platform
 import threading
 import time
@@ -16,10 +15,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .paths import APP_NAME, VERSION, app_dir, ensure_runtime, runtime_dir, static_dir
+from .paths import VERSION, app_dir, ensure_runtime, runtime_dir, static_dir
 from .pipeline import ConfigError, Pipeline, PipelineError, default_config
 
 MAX_BODY = 512 * 1024
+
+
+def _report_exception() -> None:
+    """Print a traceback only when a console/stream exists (windowed builds have none)."""
+    try:
+        traceback.print_exc()
+    except Exception:
+        pass
+
+
 _STATIC_TYPES = {
     "/": "text/html; charset=utf-8",
     "/index.html": "text/html; charset=utf-8",
@@ -56,7 +65,7 @@ class AppContext:
         for section in ("input", "source", "server"):
             if isinstance(raw.get(section), dict):
                 cfg[section].update({k: v for k, v in raw[section].items() if k in cfg[section]})
-        for key in ("encoder", "audio", "autoRestart"):
+        for key in ("encoder", "encoderPreset", "scaleQuality", "audio", "autoRestart"):
             if key in raw:
                 cfg[key] = raw[key]
         if isinstance(raw.get("outputs"), list):
@@ -96,6 +105,7 @@ def make_handler(ctx: AppContext):
     class Handler(BaseHTTPRequestHandler):
         server_version = f"RTSPSplit/{VERSION}"
         protocol_version = "HTTP/1.1"
+        timeout = 30  # a stalled client must not hold a worker thread forever
 
         # -- plumbing ---------------------------------------------------- #
 
@@ -201,7 +211,7 @@ def make_handler(ctx: AppContext):
             except (BrokenPipeError, ConnectionResetError):
                 return
             except Exception:
-                traceback.print_exc()
+                _report_exception()
                 return self._error("خطای داخلی سرور.", 500)
 
         def do_POST(self) -> None:
@@ -253,7 +263,7 @@ def make_handler(ctx: AppContext):
             except (BrokenPipeError, ConnectionResetError):
                 return
             except Exception:
-                traceback.print_exc()
+                _report_exception()
                 return self._error("خطای داخلی سرور.", 500)
 
     return Handler

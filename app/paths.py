@@ -10,7 +10,7 @@ from pathlib import Path
 
 IS_WINDOWS = os.name == "nt"
 APP_NAME = "RTSP Split"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 
 def bundle_dir() -> Path:
@@ -53,6 +53,8 @@ def ensure_runtime(folder: Path | None = None) -> list[str]:
         return []
     written: list[str] = []
     for archive in sorted(target.glob("*.zip")):
+        if not archive.stem.lower().startswith(("ffmpeg", "ffprobe", "mediamtx")):
+            continue
         try:
             with zipfile.ZipFile(archive) as bundle:
                 for info in bundle.infolist():
